@@ -1,199 +1,327 @@
-// DP Sports Cards — Whatnot Show Scraper
-// Body text parsing (proven to work) + title-based URL matching (no more index offsets).
+// DP Sports Cards — Whatnot Show Scraper (v2, rebuilt Dec 2026)
+//
+// What changed vs. v1:
+//  • Waits for the show cards to actually load (and scrolls to trigger lazy loading)
+//  • Reads each show from its own card (link + text) instead of depending on the
+//    "Upcoming Shows" heading or an exact line order
+//  • Understands dates with a year ("Mon, Jan 4, 2027, 5:00 PM")
+//  • Tries several strategies (desktop, profile page, mobile) before giving up
+//  • Can also read show data embedded in the page / network responses as a fallback
+//  • NEVER blanks the site: if nothing is found, shows.json is left untouched
+//    and the run is marked as failed (so GitHub emails you)
 
 const puppeteer = require('puppeteer-core');
 const fs   = require('fs');
 const path = require('path');
 
-const WHATNOT_URL = 'https://www.whatnot.com/user/polakoff/shows';
-const CHROME_PATH = process.env.CHROME_PATH;
-if (!CHROME_PATH) { console.error('CHROME_PATH not set'); process.exit(1); }
+const PROFILE   = 'https://www.whatnot.com/user/polakoff';
+const SHOWS_URL = process.env.TEST_SHOWS_URL || (PROFILE + '/shows');
+const OUT_PATH  = path.join(__dirname, '..', 'shows.json');
 
+const DAYS   = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const DAY_MAP = { mon:'Monday', tue:'Tuesday', wed:'Wednesday', thu:'Thursday', fri:'Friday', sat:'Saturday', sun:'Sunday' };
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ───────────────────────── date / title parsing (pure functions) ─────────────────────────
+
+function etNow() {
+  return new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+}
+function fmtEtDate(d) { return `${DAYS[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}`; }
+
+// Matches lines like:
+//   "Mon, Jun 15, 5:00 PM"   "Mon, Jan 4, 2027, 5:00 PM"   "Mon 5:00 PM"
+//   "Today 3:45 PM"          "Tomorrow 5:00 PM"            "Monday, Dec 14 at 5:00 PM"
+const DATE_RE = /^(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?,?\s+(?:([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2}:\d{2}\s*[AP]M)|(Today|Tomorrow),?\s+(?:at\s+)?(\d{1,2}:\d{2}\s*[AP]M))\b/i;
+
+function cleanTime(t) {
+  return t.replace(/\s+/g, '').toUpperCase().replace(/(\d)(AM|PM)/, '$1 $2');
+}
+
+function parseDateLine(line) {
+  const m = (line || '').trim().match(DATE_RE);
+  if (!m) return null;
+  if (m[6]) {
+    const et = etNow();
+    if (/tomorrow/i.test(m[6])) et.setDate(et.getDate() + 1);
+    return { date: fmtEtDate(et), time: cleanTime(m[7]) + ' ET' };
+  }
+  const dayName = DAY_MAP[m[1].toLowerCase()];
+  if (m[2] && m[3]) {
+    const mon = m[2].slice(0, 3);
+    const monFmt = mon.charAt(0).toUpperCase() + mon.slice(1).toLowerCase();
+    return { date: `${dayName}, ${monFmt} ${parseInt(m[3], 10)}`, time: cleanTime(m[5]) + ' ET' };
+  }
+  return { date: dayName, time: cleanTime(m[5]) + ' ET' };
+}
+
 function classifyType(title, date) {
-  const t = (title||'').toLowerCase();
-  const d = (date||'').toLowerCase();
+  const t = (title || '').toLowerCase();
+  const d = (date  || '').toLowerCase();
   if (d.includes('monday') || t.includes('big show')) return 'big';
   if (t.includes('modern') || t.includes('value') || t.includes('prizm') || t.includes('chrome')) return 'modern';
   return 'popup';
 }
 
-// Parse body text into shows (titles, dates, times).
-// Confirmed format from live Whatnot page:
-//   polakoff
-//   Mon, Jun 15, 5:00 PM
-//   21
-//   Show Title Here!
-//   Singles, Raw Cards, Vintage   ← tag line (ignored)
-//   polakoff ...
-function parseBodyText(bodyText) {
-  const lines = bodyText.split('\n').map(l => l.trim()).filter(Boolean);
+const NOISE_LINE = /^(polakoff|live|upcoming|upcoming shows.*|shows|past shows|follow|following|remind me|reminded|set reminder|notify me|share|•|·|\d+|[\d.,]+\s*[km]?)$/i;
 
-  const startIdx = lines.findIndex(l => /Upcoming Shows/i.test(l));
-  if (startIdx === -1) { console.log('⚠ "Upcoming Shows" not found in body text'); return []; }
+// Given the text lines belonging to ONE show card, pull out date/time + title.
+function parseCardLines(lines) {
+  lines = lines.map(l => l.trim()).filter(Boolean);
+  const di = lines.findIndex(l => DATE_RE.test(l));
+  if (di === -1) return null;
+  const dt = parseDateLine(lines[di]);
 
-  const endIdx = lines.findIndex((l, i) => i > startIdx && /^(Whatnot|© \d{4})/i.test(l));
-  const relevant = lines.slice(startIdx + 1, endIdx === -1 ? undefined : endIdx);
-  console.log(`Parsing ${relevant.length} lines in shows section`);
-
-  const shows = [];
-  let i = 0;
-
-  while (i < relevant.length) {
-    if (relevant[i] !== 'polakoff') { i++; continue; }
-    i++;
-
-    // Date/time line — handles day abbreviations AND "Today"/"Tomorrow"
-    const dtLine = relevant[i] || '';
-    if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Today|Tomorrow)/i.test(dtLine)) { i++; continue; }
-    i++;
-
-    // Skip counter number (30, 21, 19…)
-    if (/^\d+$/.test(relevant[i] || '')) i++;
-
-    // Title
-    const title = (relevant[i] || '').trim();
-    if (!title) { i++; continue; }
-    i++;
-
-    // Skip tag lines (comma-separated strings)
-    while (i < relevant.length && relevant[i] !== 'polakoff' && relevant[i].includes(',')) i++;
-
-    // Parse date and time — handles all Whatnot formats:
-    // "Mon, Jun 15, 5:00 PM"  "Mon 5:00 PM"  "Today 3:45 PM"  "Tomorrow 5:00 PM"
-    let date = '', time = '';
-    const full     = dtLine.match(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+([A-Za-z]+\s+\d+),?\s+(\d+:\d+\s*[AP]M)/i);
-    const short    = dtLine.match(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(\d+:\d+\s*[AP]M)/i);
-    const todayFmt = dtLine.match(/^Today\s+(\d+:\d+\s*[AP]M)/i);
-    const tmrwFmt  = dtLine.match(/^Tomorrow\s+(\d+:\d+\s*[AP]M)/i);
-
-    if (full) {
-      date = `${DAY_MAP[full[1].toLowerCase()]}, ${full[2]}`;
-      time = `${full[3]} ET`;
-    } else if (short) {
-      date = DAY_MAP[short[1].toLowerCase()] || short[1];
-      time = `${short[2]} ET`;
-    } else if (todayFmt) {
-      // Resolve "Today" to the actual calendar date in Eastern time
-      const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-      const DAYS  = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-      const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-      date = `${DAYS[et.getDay()]}, ${MONTHS[et.getMonth()]} ${et.getDate()}`;
-      time = `${todayFmt[1]} ET`;
-    } else if (tmrwFmt) {
-      const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-      et.setDate(et.getDate() + 1);
-      const DAYS  = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-      const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-      date = `${DAYS[et.getDay()]}, ${MONTHS[et.getMonth()]} ${et.getDate()}`;
-      time = `${tmrwFmt[1]} ET`;
-    } else {
-      date = dtLine;
-    }
-
-    shows.push({ title, date, time, type: classifyType(title, date), url: WHATNOT_URL });
-  }
-
-  return shows;
+  // Title = first meaningful line after the date line (falls back to lines before it)
+  const after  = lines.slice(di + 1);
+  const before = lines.slice(0, di).reverse();
+  const title = [...after, ...before].find(l => !NOISE_LINE.test(l) && !DATE_RE.test(l) && l.length > 2);
+  if (!title) return null;
+  return { title: title.replace(/\s+/g, ' ').trim(), ...dt };
 }
 
-// Find the best matching URL for a show title from the page's link map.
-// Matches by checking if the link's text content contains the show title.
-// This avoids positional index errors entirely.
-function findUrlForTitle(title, linkMap) {
-  if (!title) return WHATNOT_URL;
-  const t = title.toLowerCase();
+function liveId(href) {
+  const m = (href || '').match(/\/live\/([0-9a-f-]{8,})/i);
+  return m ? m[1] : null;
+}
 
-  // Exact title match first
-  let match = linkMap.find(l =>
-    l.text.toLowerCase().includes(t) &&
-    l.href !== WHATNOT_URL &&
-    !l.href.match(/\/user\/[^/]+\/?$/)   // not just a profile page
-  );
-
-  // Fuzzy: first 25 characters of title (handles truncation)
-  if (!match && title.length > 15) {
-    const slug = t.slice(0, 25);
-    match = linkMap.find(l =>
-      l.text.toLowerCase().includes(slug) &&
-      l.href !== WHATNOT_URL &&
-      !l.href.match(/\/user\/[^/]+\/?$/)
-    );
+// Fallback: loose parse of the whole page text (no heading / "polakoff" line required).
+// Returns shows without URLs (URLs get matched later by title).
+function parseBodyTextLoose(bodyText) {
+  const lines = bodyText.split('\n').map(l => l.trim()).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!DATE_RE.test(lines[i])) continue;
+    const card = parseCardLines(lines.slice(i, i + 4));
+    if (card) out.push(card);
   }
+  return out;
+}
 
-  return match ? match.href : WHATNOT_URL;
+// ───────────────────────── embedded JSON fallback ─────────────────────────
+
+function showsFromJson(root) {
+  const found = [];
+  const seen = new Set();
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  (function walk(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 25 || seen.has(node)) return;
+    seen.add(node);
+    if (!Array.isArray(node)) {
+      const id = ['id', 'uuid', 'liveId', 'livestreamId'].map(k => node[k]).find(v => typeof v === 'string' && UUID.test(v));
+      const title = ['title', 'name', 'label'].map(k => node[k]).find(v => typeof v === 'string' && v.length > 3);
+      const timeKey = Object.keys(node).find(k => /(start|sched)/i.test(k) && (typeof node[k] === 'string' || typeof node[k] === 'number'));
+      if (id && title && timeKey && /polakoff/i.test(JSON.stringify(node).slice(0, 4000))) {
+        let v = node[timeKey];
+        if (typeof v === 'number') v = v < 1e12 ? v * 1000 : v;
+        const d = new Date(v);
+        if (!isNaN(d) && d.getTime() > Date.now() - 3 * 3600 * 1000) {
+          const et = new Date(d.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+          const time = d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' });
+          found.push({ title, date: fmtEtDate(et), time: time + ' ET', ts: d.getTime(), url: `https://www.whatnot.com/live/${id}` });
+        }
+      }
+    }
+    for (const k of Object.keys(node)) walk(node[k], depth + 1);
+  })(root, 0);
+  return found.sort((a, b) => a.ts - b.ts).map(({ ts, ...s }) => s);
+}
+
+// ───────────────────────── browser work ─────────────────────────
+
+const STRATEGIES = [
+  { name: 'desktop /shows',  url: SHOWS_URL, mobile: false },
+  { name: 'desktop profile', url: PROFILE,   mobile: false },
+  { name: 'mobile /shows',   url: SHOWS_URL, mobile: true  },
+];
+
+async function autoScroll(page) {
+  await page.evaluate(async () => {
+    for (let y = 0; y < 6; y++) {
+      window.scrollBy(0, 700);
+      await new Promise(r => setTimeout(r, 500));
+    }
+    window.scrollTo(0, 0);
+  });
+}
+
+async function tryStrategy(browser, strat, attempt) {
+  console.log(`\n--- Attempt ${attempt}: ${strat.name} ---`);
+  const page = await browser.newPage();
+  const jsonBodies = [];
+  try {
+    const realUA = (await browser.userAgent()).replace(/HeadlessChrome/g, 'Chrome');
+    if (strat.mobile) {
+      await page.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1');
+      await page.setViewport({ width: 414, height: 896, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+    } else {
+      await page.setUserAgent(realUA);
+      await page.setViewport({ width: 1440, height: 900 });
+    }
+    await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => false });
+      Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+      Object.defineProperty(navigator, 'plugins',   { get: () => [1, 2, 3, 4, 5] });
+      window.chrome = window.chrome || { runtime: {} };
+    });
+
+    page.on('response', async res => {
+      try {
+        const ct = res.headers()['content-type'] || '';
+        if (!ct.includes('json')) return;
+        const text = await res.text();
+        if (text.length < 3000000 && /polakoff/i.test(text)) jsonBodies.push({ url: res.url(), text });
+      } catch (_) {}
+    });
+
+    await page.goto(strat.url, { waitUntil: 'networkidle2', timeout: 60000 });
+    console.log('Page title:', await page.title());
+
+    // Give the shows time to appear; scroll to trigger lazy loading.
+    try { await page.waitForSelector('a[href*="/live/"]', { timeout: 25000 }); }
+    catch (_) { console.log('No /live/ links appeared after 25s'); }
+    await autoScroll(page);
+    await sleep(2500);
+
+    const bodyText = await page.evaluate(() => document.body ? document.body.innerText : '');
+    console.log(`Body text length: ${bodyText.length}`);
+
+    // ── Method 1: one card per /live/ link ──
+    const cards = await page.evaluate(() => {
+      const out = [];
+      const idOf = h => { const m = (h || '').match(/\/live\/([0-9a-f-]{8,})/i); return m ? m[1] : null; };
+      const anchors = [...document.querySelectorAll('a[href*="/live/"]')];
+      for (const a of anchors) {
+        const id = idOf(a.href);
+        // Climb to the biggest container that still holds ONLY this show's links
+        // (that's the whole card: image + date badge + title + tags).
+        let el = a;
+        for (let i = 0; i < 8 && el.parentElement; i++) {
+          const p = el.parentElement;
+          const ids = new Set([...p.querySelectorAll('a[href*="/live/"]')].map(x => idOf(x.href)));
+          if (ids.size > 1 || (p.innerText || '').length > 700) break;
+          el = p;
+        }
+        out.push({ href: a.href, text: (el.innerText || a.innerText || '').trim(), aria: a.getAttribute('aria-label') || '' });
+      }
+      return out;
+    });
+    console.log(`/live/ links found: ${cards.length}`);
+
+    const byId = new Map();
+    for (const c of cards) {
+      const id = liveId(c.href);
+      if (!id || byId.has(id)) continue;
+      let parsed = parseCardLines(c.text.split('\n'));
+      if (!parsed && c.aria) parsed = parseCardLines(c.aria.split(/[\n|]/));
+      if (parsed) byId.set(id, { ...parsed, url: `https://www.whatnot.com/live/${id}` });
+    }
+    let shows = [...byId.values()];
+    console.log(`Method 1 (cards): ${shows.length} shows`);
+
+    // ── Method 2: loose text parse + match titles to links ──
+    if (shows.length === 0) {
+      const loose = parseBodyTextLoose(bodyText);
+      const links = await page.evaluate(() =>
+        [...document.querySelectorAll('a[href*="/live/"]')].map(a => ({ href: a.href, text: (a.innerText || a.textContent || '').trim() })));
+      shows = loose.map(s => {
+        const t = s.title.toLowerCase();
+        const hit = links.find(l => l.text.toLowerCase().includes(t) || (t.length > 20 && l.text.toLowerCase().includes(t.slice(0, 20))));
+        return { ...s, url: hit ? hit.href.split('?')[0] : PROFILE };
+      });
+      console.log(`Method 2 (text): ${shows.length} shows`);
+    }
+
+    // ── Method 3: data embedded in the page / network responses ──
+    if (shows.length === 0) {
+      const fromJson = [];
+      try {
+        const nextData = await page.evaluate(() => {
+          const el = document.getElementById('__NEXT_DATA__');
+          return el ? el.textContent : null;
+        });
+        if (nextData) fromJson.push(...showsFromJson(JSON.parse(nextData)));
+      } catch (_) {}
+      for (const j of jsonBodies) {
+        try { fromJson.push(...showsFromJson(JSON.parse(j.text))); } catch (_) {}
+      }
+      const seenIds = new Set();
+      shows = fromJson.filter(s => !seenIds.has(s.url) && seenIds.add(s.url));
+      console.log(`Method 3 (embedded data): ${shows.length} shows (from ${jsonBodies.length} JSON responses)`);
+    }
+
+    if (shows.length === 0) {
+      // Diagnostics so we can see exactly what the headless browser was served
+      console.log('\n⚠ Nothing found. DEBUG INFO (paste this log if you need help):');
+      console.log('Final URL:', page.url());
+      console.log('Body text (first 2500 chars):\n' + bodyText.slice(0, 2500));
+      const links = await page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => a.getAttribute('href')).slice(0, 60));
+      console.log('First links:', JSON.stringify(links));
+    }
+    return { shows, bodyText };
+  } finally {
+    await page.close().catch(() => {});
+  }
 }
 
 async function scrape() {
-  console.log('=== DP Sports Cards — Show Scraper ===');
-  console.log('TZ:', process.env.TZ);
+  console.log('=== DP Sports Cards — Show Scraper v2 ===');
+  console.log('TZ:', process.env.TZ, '| now (ET):', fmtEtDate(etNow()));
+
+  const CHROME_PATH = process.env.CHROME_PATH;
+  if (!CHROME_PATH) throw new Error('CHROME_PATH not set');
 
   const browser = await puppeteer.launch({
     executablePath: CHROME_PATH,
     headless: true,
-    args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu','--window-size=1280,800']
+    args: [
+      '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+      '--disable-blink-features=AutomationControlled', '--window-size=1440,900', '--lang=en-US'
+    ]
   });
 
   let shows = [];
-
+  let pageSaidNone = false;
   try {
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1280, height: 800 });
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
-
-    console.log('Loading page…');
-    await page.goto(WHATNOT_URL, { waitUntil: 'networkidle2', timeout: 60000 });
-    await new Promise(r => setTimeout(r, 4000));
-
-    console.log('Page title:', await page.title());
-
-    // Step 1: Parse body text for show titles / dates / times
-    const bodyText = await page.evaluate(() => document.body?.innerText || '');
-    shows = parseBodyText(bodyText);
-    console.log(`Body text parsed: ${shows.length} shows found`);
-
-    // Step 2: Build a map of every link on the page with its visible text
-    const linkMap = await page.evaluate(() =>
-      [...document.querySelectorAll('a[href]')].map(a => ({
-        href: a.href,
-        text: (a.innerText || a.textContent || '').trim()
-      })).filter(l => l.href.includes('whatnot.com') && l.text.length > 0)
-    );
-
-    console.log(`\nAll Whatnot links found on page (${linkMap.length}):`);
-    linkMap.forEach(l => console.log(`  [${l.href.replace('https://www.whatnot.com','')}]  "${l.text.slice(0,60).replace(/\n/g,' ')}"`));
-
-    // Step 3: For each show, find its URL by matching the title against link text
-    shows = shows.map(show => {
-      const url = findUrlForTitle(show.title, linkMap);
-      console.log(`  "${show.title}" → ${url === WHATNOT_URL ? '(fallback)' : url.replace('https://www.whatnot.com','')}`);
-      return { ...show, url };
-    });
-
+    for (let i = 0; i < STRATEGIES.length && shows.length === 0; i++) {
+      try {
+        const r = await tryStrategy(browser, STRATEGIES[i], i + 1);
+        shows = r.shows;
+        if (shows.length === 0 && /no upcoming shows|no shows (scheduled|yet)/i.test(r.bodyText)) pageSaidNone = true;
+      } catch (e) {
+        console.log(`Attempt ${i + 1} error: ${e.message}`);
+      }
+    }
   } finally {
     await browser.close();
   }
 
-  // Deduplicate by title + date
+  // Deduplicate (by URL, then title+date), cap at 20
   const seen = new Set();
   shows = shows.filter(s => {
-    const k = `${s.title}|${s.date}`;
+    const k = s.url && s.url !== PROFILE ? s.url : `${s.title}|${s.date}`;
     if (seen.has(k)) return false;
     seen.add(k); return true;
-  }).slice(0, 20);
+  }).slice(0, 20).map(s => ({
+    title: s.title, date: s.date, time: s.time, type: classifyType(s.title, s.date), url: s.url || PROFILE
+  }));
 
-  const outPath = path.join(__dirname, '..', 'shows.json');
-  const output = { lastUpdated: new Date().toISOString(), shows };
-  fs.writeFileSync(outPath, JSON.stringify(output, null, 2));
+  if (shows.length === 0 && !pageSaidNone) {
+    // Don't wipe the site over a bad page load — keep the last good list and fail loudly.
+    console.error('\n✖ No shows found on any attempt. Leaving shows.json unchanged.');
+    process.exit(1);
+  }
 
+  fs.writeFileSync(OUT_PATH, JSON.stringify({ lastUpdated: new Date().toISOString(), shows }, null, 2));
   console.log(`\n=== SAVED ${shows.length} shows ===`);
-  shows.forEach(s => console.log(`  [${s.type}] "${s.title}" | ${s.date} | ${s.time} | ${s.url.replace('https://www.whatnot.com','')}`));
+  shows.forEach(s => console.log(`  [${s.type}] "${s.title}" | ${s.date} | ${s.time} | ${s.url.replace('https://www.whatnot.com', '')}`));
 }
 
-scrape().catch(err => {
-  console.error('Fatal:', err.message);
-  const p = path.join(__dirname, '..', 'shows.json');
-  if (!fs.existsSync(p)) fs.writeFileSync(p, '[]');
-  process.exit(1);
-});
+if (require.main === module) {
+  scrape().catch(err => { console.error('Fatal:', err.message); process.exit(1); });
+}
+
+module.exports = { parseDateLine, parseCardLines, parseBodyTextLoose, showsFromJson, liveId };
