@@ -284,16 +284,16 @@ async function scrape() {
   });
 
   let shows = [];
-  let pageSaidNone = false;
   try {
     for (let i = 0; i < STRATEGIES.length && shows.length === 0; i++) {
       try {
         const r = await tryStrategy(browser, STRATEGIES[i], i + 1);
         shows = r.shows;
-        if (shows.length === 0 && /no upcoming shows|no shows (scheduled|yet)/i.test(r.bodyText)) pageSaidNone = true;
+        if (shows.length === 0 && /no shows|nothing at the moment/i.test(r.bodyText)) console.log('Whatnot served a "no shows" page — will retry (this page can be flaky).');
       } catch (e) {
         console.log(`Attempt ${i + 1} error: ${e.message}`);
       }
+      if (shows.length === 0 && i < STRATEGIES.length - 1) await sleep(20000);
     }
   } finally {
     await browser.close();
@@ -309,8 +309,8 @@ async function scrape() {
     title: s.title, date: s.date, time: s.time, type: classifyType(s.title, s.date), url: s.url || PROFILE
   }));
 
-  if (shows.length === 0 && !pageSaidNone) {
-    // Don't wipe the site over a bad page load — keep the last good list and fail loudly.
+  if (shows.length === 0) {
+    // Never wipe the site over an empty/odd page load — keep the last good list and fail loudly.
     console.error('\n✖ No shows found on any attempt. Leaving shows.json unchanged.');
     process.exit(1);
   }
